@@ -43,14 +43,26 @@ if (!existsSync(ssrEntry)) die('dist-ssr/entry-server.js not found. Run `npm run
 const app = await import(pathToFileURL(ssrEntry).href)
 const template = await readFile(path.join(dist, 'index.html'), 'utf8')
 
+const buildStarted = performance.now()
+const timings = { apiAttempts: 0, apiMs: 0, retries: 0, renderCalls: 0, renderMs: 0, writeCalls: 0, writeMs: 0 }
+const ms = (value) => `${value.toFixed(0)}ms`
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 async function retry(fn, label, tries = 4) {
   for (let i = 0; ; i++) {
+    const attemptStarted = performance.now()
+    timings.apiAttempts++
     try {
-      return await fn()
+      const result = await fn()
+      const elapsed = performance.now() - attemptStarted
+      timings.apiMs += elapsed
+      console.log(`[prerender] api ok ${label} ${ms(elapsed)}`)
+      return result
     } catch (e) {
+      const elapsed = performance.now() - attemptStarted
+      timings.apiMs += elapsed
       const status = e?.response?.status
       const body = e?.response?.data
+      console.log(`[prerender] api failed ${label} HTTP ${status ?? 'Network Error'} ${ms(elapsed)}`)
 
       // A 400 & 404 is usually a bad request; retrying the same request won't help.
       if (status === 404 ||status === 400) {
@@ -69,6 +81,7 @@ async function retry(fn, label, tries = 4) {
         )
       }
 
+      timings.retries++
       const waitMs = status === 429
         ? 10000
         : 2000 * 2 ** i
@@ -91,9 +104,14 @@ const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, 
 const slim = (r) => ({ hsCode: r.hsCode, productName: r.productName, categoryId: r.categoryId, categoryName: r.categoryName, year: r.year, countryName: r.countryName })
 
 async function writePage(urlPath, html) {
+  const started = performance.now()
   const file = urlPath === '/' ? path.join(dist, 'index.html') : path.join(dist, ...urlPath.split('/').filter(Boolean), 'index.html')
   await mkdir(path.dirname(file), { recursive: true })
   await writeFile(file, html)
+  const elapsed = performance.now() - started
+  timings.writeCalls++
+  timings.writeMs += elapsed
+  console.log(`[prerender] write ${urlPath} ${ms(elapsed)}`)
 }
 
 console.log(`[prerender] site ${SITE_URL}  indexable=${INDEXABLE}  api calls x${CONCURRENCY}`)
@@ -104,28 +122,38 @@ const index = app.countryIndexFor(countries)
 const base = { countries, categories }
 
 const sitemap = [] // { path, lastmod }
-const stats = { countryPages: 0, productPages: 0, skippedNoData: 0, failed: [] }
+const stats = { countryPages: 0, productPages: 0, skippedNoData: 0, demandResponses: 0, demandNoData: 0, demandFailures: 0, failed: [] }
 
 // SPA shell (no preloaded state => client mounts without hydration). Useful as the host's SPA fallback.
 await writeFile(path.join(dist, '200.html'), template.replace('<!--preload-->', '').replace('<!--app-html-->', ''))
 
 async function renderChecked(url, preload, expected) {
+  const started = performance.now()
   const { html, routeName } = await app.render(url, preload, template)
+  const elapsed = performance.now() - started
+  timings.renderCalls++
+  timings.renderMs += elapsed
+  console.log(`[prerender] render ${url} ${ms(elapsed)}`)
   if (routeName !== expected) throw new Error(`${url} rendered route "${routeName}", expected "${expected}"`)
   return html
 }
 
 let homeLastmod
 for (const c of countries) {
+  const countryStarted = performance.now()
   const slug = index.slugById.get(c.id)
   // 1) list the country's products (rows are per year/state/port, so de-duplicate by HS code)
   const products = new Map() // hsCode -> { name, lastmod }
   let seedRows = []
   let countryLastmod
+  let productListRequests = 0
+  let productRowsFetched = 0
   const seen = new Set()
   for (let skip = 0, guard = 0; guard < 5000; guard++) {
     const res = await retry(() => app.getProductsByCountry(c.id, { top: ROWS_PAGE, skip },API_TOKEN), `products ${c.name} @${skip}`)
+    productListRequests++
     const items = res.items ?? []
+    productRowsFetched += items.length
     if (!items.length) break
     if (items.every((r) => seen.has(r.id))) { 
       //uncomment for development
@@ -161,31 +189,35 @@ for (const c of countries) {
     const url = `${countryUrl}/product/${app.buildProductKey(hs, p.name)}`
     try {
       let data
-      try { data = await retry(() => app.getExportProductByHsncode(hs, c.id, API_TOKEN), `demand ${hs}/${c.name}`) }
+      try {
+        data = await retry(() => app.getExportProductByHsncode(hs, c.id, API_TOKEN), `demand ${hs}/${c.name}`)
+        stats.demandResponses++
+      }
       catch (e) {
-  const message = String(e?.message ?? e)
+        const message = String(e?.message ?? e)
+        const isNoData =
+          /\b404\b/.test(message) ||
+          /No market\s*insights found/i.test(message)
 
-  const isNoData =
-    /\b404\b/.test(message) ||
-    /No market\s*insights found/i.test(message)
+        if (isNoData) {
+          stats.skippedNoData++
+          stats.demandNoData++
+          return
+        }
 
-  if (isNoData) {
-    stats.skippedNoData++
-    return
-  }
-
-  throw e
-}
+        stats.demandFailures++
+        throw e
+      }
       // Render every listed product so internal links never dead-end. Pages without country data render as "noindex"
       // (see CountryView) and stay out of the sitemap, which only lists pages worth indexing.
       const html = await renderChecked(url, { ...preloadCountry, demand: { hsCode: hs, countryId: c.id, data } }, 'product')
       await writePage(url, html)
-      if (data?.insights?.length) { sitemap.push({ path: url, lastmod: p.lastmod }); stats.productPages++; ok++ } else stats.skippedNoData++
+      if (data?.insights?.length) { sitemap.push({ path: url, lastmod: p.lastmod }); stats.productPages++; ok++ } else { stats.skippedNoData++; stats.demandNoData++ }
     } catch (e) {
       stats.failed.push(`${url} (${e.message})`)
     }
   })
-  console.log(`[prerender] ${c.name.padEnd(22)} ${String(products.size).padStart(5)} products, ${String(ok).padStart(5)} pages`)
+  console.log(`[prerender] ${c.name.padEnd(22)} ${String(products.size).padStart(5)} HS candidates, ${String(ok).padStart(5)} pages, listRequests=${productListRequests}, rows=${productRowsFetched}, elapsed=${ms(performance.now() - countryStarted)}`)
 }
 
 // Home + 404
@@ -215,6 +247,8 @@ await writeFile(path.join(dist, 'robots.txt'), INDEXABLE
 await writeFile(path.join(dist, '_redirects'), countries.map((c) => `/country/${c.id} /country/${index.slugById.get(c.id)} 301`).join('\n') + '\n')
 
 console.log(`\n[prerender] done: ${stats.countryPages} country pages, ${stats.productPages} product pages, ${stats.skippedNoData} pages without country data (rendered as noindex, not in sitemap), ${sitemap.length} URLs in sitemap`)
+console.log(`[prerender] demand summary: responses=${stats.demandResponses}, noData=${stats.demandNoData}, failed=${stats.demandFailures}`)
+console.log(`[prerender] timing summary: total=${ms(performance.now() - buildStarted)}, apiAttempts=${timings.apiAttempts}, apiTime=${ms(timings.apiMs)}, retries=${timings.retries}, renders=${timings.renderCalls}/${ms(timings.renderMs)}, writes=${timings.writeCalls}/${ms(timings.writeMs)}`)
 if (stats.failed.length) {
   console.error(`[prerender] ${stats.failed.length} product pages failed:\n  ` + stats.failed.slice(0, 10).join('\n  '))
   const total = stats.productPages + stats.failed.length
